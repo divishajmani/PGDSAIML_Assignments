@@ -1,0 +1,19 @@
+# Deep Learning & Hyperparameter Tuning
+tensorflow
+keras-tuner
+
+# Web Application & Deployment
+streamlit
+
+# Data Processing & Image Handling
+numpy
+pandas
+pillow
+
+# Evaluation & Visualization
+matplotlib
+seaborn
+scikit-learn
+
+# Notebook Execution
+jupyter
