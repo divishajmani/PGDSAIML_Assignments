@@ -1,187 +1,160 @@
 import os
+import glob
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from PIL import Image
+import streamlit as st
 
-# 1. Environment variables MUST be set before importing TF or Matplotlib
+# -----------------------------------------------------------------------------
+# 0. MACOS & TENSORFLOW THREAD SAFETY SETTINGS (PREVENTS MUTEX DEADLOCKS)
+# -----------------------------------------------------------------------------
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-os.environ["NUMEXPR_NUM_THREADS"] = "1"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-# 2. CRITICAL FOR macOS: Set Matplotlib to non-interactive backend
-import matplotlib
-matplotlib.use("Agg")
-
-import tensorflow as tf
-
-# 3. Restrict TensorFlow to single-threaded operations to avoid C++ mutex deadlocks
 tf.config.threading.set_inter_op_parallelism_threads(1)
 tf.config.threading.set_intra_op_parallelism_threads(1)
-import streamlit as st
-import tensorflow as tf
-import numpy as np
-from PIL import Image
-import matplotlib.pyplot as plt
 
 # -----------------------------------------------------------------------------
-# 1. PAGE CONFIGURATION & STYLING
+# 1. STREAMLIT PAGE CONFIGURATION
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="FloodNet Semantic Segmentation",
+    page_title="FloodNet Semantic Segmentation Studio",
     page_icon="🌊",
     layout="wide"
 )
 
-st.title("🌊 Post-Disaster Flood Area Segmentation")
-st.write("Upload aerial drone imagery to generate real-time pixel-level flood disaster assessment masks.")
+st.title("🌊 FloodNet Post-Disaster Segmentation Studio")
+st.markdown(
+    "Upload aerial drone imagery to generate real-time segmentation masks and compare predictions "
+    "across **Standard** and **Hyperparameter-Tuned** models trained on the **FloodNet** dataset."
+)
 
 # -----------------------------------------------------------------------------
-# 2. CLASS NAMES AND RGB COLOR PALETTE
+# 2. FLOODNET 10-CLASS DEFINITIONS & RGB COLOR PALETTE
 # -----------------------------------------------------------------------------
 CLASS_NAMES = [
-    "Background", "Building-flooded", "Building-non-flooded", 
-    "Road-flooded", "Road-non-flooded", "Water", 
-    "Tree", "Vehicle", "Pool", "Grass"
+    "Background",
+    "Building-flooded",
+    "Building-non-flooded",
+    "Road-flooded",
+    "Road-non-flooded",
+    "Water",
+    "Tree",
+    "Vehicle",
+    "Pool",
+    "Grass"
 ]
 
 COLOR_MAP = np.array([
-    [0, 0, 0],       # 0: Background (Black)
-    [255, 0, 0],     # 1: Building-flooded (Red)
-    [180, 0, 0],     # 2: Building-non-flooded (Dark Red)
-    [0, 255, 255],   # 3: Road-flooded (Cyan)
-    [128, 128, 128], # 4: Road-non-flooded (Gray)
-    [0, 0, 255],     # 5: Water (Blue)
-    [0, 128, 0],     # 6: Tree (Green)
-    [255, 255, 0],   # 7: Vehicle (Yellow)
-    [255, 0, 255],   # 8: Pool (Magenta)
-    [0, 255, 0]      # 9: Grass (Light Green)
+    [0, 0, 0],          # 0: Background (Black)
+    [255, 0, 0],        # 1: Building-flooded (Red)
+    [139, 0, 0],        # 2: Building-non-flooded (Dark Red)
+    [0, 255, 255],      # 3: Road-flooded (Cyan)
+    [128, 128, 128],    # 4: Road-non-flooded (Gray)
+    [0, 0, 255],        # 5: Water (Blue)
+    [0, 128, 0],        # 6: Tree (Green)
+    [255, 255, 0],      # 7: Vehicle (Yellow)
+    [255, 0, 255],      # 8: Pool (Magenta)
+    [144, 238, 144]     # 9: Grass (Light Green)
 ], dtype=np.uint8)
 
-# Dummy custom loss placeholder for model loading
-def combined_loss(y_true, y_pred):
-    return tf.keras.losses.sparse_categorical_crossentropy(y_true, y_pred)
+# -----------------------------------------------------------------------------
+# 3. DYNAMIC TFLITE MODEL DISCOVERY & INFERENCE HELPERS
+# -----------------------------------------------------------------------------
+TFLITE_DIR = "tflite"
 
-# -----------------------------------------------------------------------------
-# 3. CACHED MODEL LOADING (With compile=False)
-# -----------------------------------------------------------------------------
 @st.cache_resource
-def load_segmentation_model(model_filename):
-    """Loads Keras model without training optimizer state to avoid C++ thread locks."""
+def load_tflite_interpreter(tflite_filepath):
+    """Loads and caches TFLite interpreters for fast, thread-safe CPU inference."""
     try:
-        # compile=False prevents initializing unnecessary training optimizer mutexes
-        model = tf.keras.models.load_model(model_filename, compile=False)
-        return model
+        interpreter = tf.lite.Interpreter(model_path=tflite_filepath)
+        interpreter.allocate_tensors()
+        return interpreter
     except Exception as e:
-        st.error(f"Error loading checkpoint '{model_filename}': {e}")
+        st.error(f"Error loading TFLite model at `{tflite_filepath}`: {e}")
         return None
 
-# Sidebar Model Selection
-st.sidebar.header("⚙️ Model Configuration")
-selected_model_name = st.sidebar.selectbox(
-    "Select Architecture:",
-    ["Baseline U-Net", "MobileNetV2 U-Net", "DeepLabV3+"]
-)
+def discover_tflite_models(directory=TFLITE_DIR):
+    """Scans the tflite folder and creates user-friendly labels for all 6 models."""
+    if not os.path.exists(directory):
+        return {}
 
-model_file_map = {
-    "Baseline U-Net": "best_Baseline_UNet.keras",
-    "MobileNetV2 U-Net": "best_MobileNetV2_UNet.keras",
-    "DeepLabV3+": "best_DeepLabV3_Plus.keras"
-}
+    files = glob.glob(os.path.join(directory, "*.tflite"))
+    model_map = {}
+    
+    for filepath in sorted(files):
+        filename = os.path.basename(filepath)
+        clean_name = filename.replace(".tflite", "").replace("_best", "").replace("best_", "")
+        
+        # Distinguish tuned vs standard models cleanly in UI
+        if filename.startswith("tuned_"):
+            formatted_label = f"⚡ Tuned: {clean_name.replace('tuned_', '').replace('_', ' ').title()}"
+        else:
+            formatted_label = f"🔹 Standard: {clean_name.replace('_', ' ').title()}"
+            
+        model_map[formatted_label] = filepath
 
-model_path = model_file_map[selected_model_name]
-model = load_segmentation_model(model_path)
+    return model_map
 
-if model is not None:
-    st.sidebar.success(f"Loaded: `{model_path}`")
-
-# Mask Transparency Slider
-alpha = st.sidebar.slider("Mask Overlay Transparency (Alpha)", 0.0, 1.0, 0.45, 0.05)
-
-# -----------------------------------------------------------------------------
-# 4. HELPER FUNCTIONS FOR PREPROCESSING & VISUALIZATION
-# -----------------------------------------------------------------------------
-def decode_mask_to_rgb(mask):
-    """Converts 2D class indices (128x128) into 3D RGB color map."""
-    return COLOR_MAP[mask]
+def run_tflite_inference(interpreter, input_tensor):
+    """Executes a forward pass using TFLite interpreter."""
+    input_details = interpreter.get_input_details()
+    output_details = interpreter.get_output_details()
+    
+    interpreter.set_tensor(input_details[0]['index'], input_tensor.astype(np.float32))
+    interpreter.invoke()
+    return interpreter.get_tensor(output_details[0]['index'])
 
 def preprocess_image(pil_img, target_size=(128, 128)):
-    """Preprocesses user uploaded image for Keras model prediction."""
+    """Resizes and normalizes image to tensor shape (1, 128, 128, 3)."""
     img_resized = pil_img.resize(target_size)
-    img_array = np.array(img_resized) / 255.0  # Normalize to [0, 1]
-    
-    # Remove alpha channel if RGBA
+    img_array = np.array(img_resized, dtype=np.float32) / 255.0
     if img_array.shape[-1] == 4:
         img_array = img_array[..., :3]
-        
-    img_tensor = np.expand_dims(img_array, axis=0)  # Shape: (1, 128, 128, 3)
-    return img_resized, img_tensor
+    return img_resized, np.expand_dims(img_array, axis=0)
+
+def decode_mask_to_rgb(mask_2d):
+    """Maps 2D class predictions into a 3D RGB color map."""
+    return COLOR_MAP[mask_2d]
 
 # -----------------------------------------------------------------------------
-# 2. INFERENCE WORKFLOW (Direct __call__ execution)
+# 4. SIDEBAR CONTROLS & MODEL SELECTION
 # -----------------------------------------------------------------------------
-if uploaded_file is not None and model is not None:
-    # Read and preprocess image
-    raw_img = Image.open(uploaded_file).convert("RGB")
-    display_img, input_tensor = preprocess_image(raw_img)
+st.sidebar.header("⚙️ Application Mode")
 
-    with st.spinner("Running neural network segmentation..."):
-        # FIX: Use direct call model(..., training=False) instead of model.predict()
-        # This executes synchronously in the main thread without spawning C++ worker threads
-        prediction_tensor = model(input_tensor, training=False)
-        prediction = prediction_tensor.numpy()
-        
-        # Get class predictions (shape: 128x128)
-        pred_mask = np.argmax(prediction[0], axis=-1)
+available_models = discover_tflite_models()
 
-    # Convert predicted mask to RGB
-    rgb_mask = decode_mask_to_rgb(pred_mask)
-    
-    # Create Blended Overlay Image
-    display_np = np.array(display_img)
-    overlay_img = (display_np * (1 - alpha) + rgb_mask * alpha).astype(np.uint8)
+if not available_models:
+    st.sidebar.error(f"⚠️ No `.tflite` models found in `{TFLITE_DIR}/`. Please run the conversion script.")
 
-    # Display Images Side-by-Side
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.subheader("📷 Original Aerial Photo")
-        st.image(display_img, use_column_width=True)
-        
-    with col2:
-        st.subheader("🎨 Predicted Segmentation Mask")
-        st.image(rgb_mask, use_column_width=True)
+app_mode = st.sidebar.radio(
+    "Select Mode:",
+    ["Single Model Analysis", "Multi-Model Comparison"]
+)
 
-    with col3:
-        st.subheader("🔍 Blended Overlay Map")
-        st.image(overlay_img, use_column_width=True)
-
-    # -------------------------------------------------------------------------
-    # 6. CLASS DISTRIBUTION STATISTICS & LEGEND
-    # -------------------------------------------------------------------------
-    st.markdown("---")
-    st.subheader("📊 Detected Surface Area Distribution")
-    
-    unique_classes, counts = np.unique(pred_mask, return_counts=True)
-    total_pixels = pred_mask.size
-    
-    stats = []
-    for cls_id, count in zip(unique_classes, counts):
-        pct = (count / total_pixels) * 100
-        stats.append({
-            "Class ID": cls_id,
-            "Class Name": CLASS_NAMES[cls_id],
-            "Pixel Count": count,
-            "Coverage (%)": f"{pct:.2f}%"
-        })
-
-    st.dataframe(stats, use_container_width=True)
-
-# -----------------------------------------------------------------------------
-# 7. COLOR LEGEND IN SIDEBAR
-# -----------------------------------------------------------------------------
 st.sidebar.markdown("---")
-st.sidebar.subheader("🎨 Color Palette Legend")
+st.sidebar.header("🎯 Model Selection")
+
+if app_mode == "Single Model Analysis":
+    selected_label = st.sidebar.selectbox(
+        "Choose Model Architecture:",
+        options=list(available_models.keys()) if available_models else []
+    )
+    selected_models = [selected_label] if selected_label else []
+else:
+    selected_models = st.sidebar.multiselect(
+        "Select Models to Compare (Up to 6):",
+        options=list(available_models.keys()),
+        default=list(available_models.keys())[:2] if len(available_models) >= 2 else list(available_models.keys())
+    )
+
+alpha = st.sidebar.slider("Mask Overlay Transparency (Alpha)", 0.0, 1.0, 0.45, 0.05)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("🎨 Class Legend")
 for i, name in enumerate(CLASS_NAMES):
     rgb = COLOR_MAP[i]
     hex_color = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
@@ -189,3 +162,110 @@ for i, name in enumerate(CLASS_NAMES):
         f'<span style="color:{hex_color}; font-size: 18px;">■</span> **{i}: {name}**',
         unsafe_allow_html=True
     )
+
+# -----------------------------------------------------------------------------
+# 5. MAIN INFERENCE & COMPARISON WORKFLOW
+# -----------------------------------------------------------------------------
+uploaded_file = st.file_uploader(
+    "Upload an aerial drone image (JPG, JPEG, PNG)...", 
+    type=["jpg", "jpeg", "png"]
+)
+
+if uploaded_file is not None:
+    if not selected_models:
+        st.warning("⚠️ Please select at least one model from the sidebar.")
+    else:
+        raw_img = Image.open(uploaded_file).convert("RGB")
+        display_img, input_tensor = preprocess_image(raw_img)
+
+        # Execute inference for all selected models
+        results = {}
+        with st.spinner(f"Running segmentation inference on {len(selected_models)} model(s)..."):
+            for label in selected_models:
+                filepath = available_models[label]
+                interpreter = load_tflite_interpreter(filepath)
+                if interpreter is not None:
+                    output_data = run_tflite_inference(interpreter, input_tensor)
+                    pred_mask = np.argmax(output_data, axis=-1)[0]  # Shape: (128, 128)
+                    rgb_mask = decode_mask_to_rgb(pred_mask)
+                    display_np = np.array(display_img)
+                    overlay_img = (display_np * (1.0 - alpha) + rgb_mask * alpha).astype(np.uint8)
+
+                    # Calculate per-class coverage percentages
+                    unique_cls, counts = np.unique(pred_mask, return_counts=True)
+                    pct_map = {cls_id: (cnt / pred_mask.size) * 100.0 for cls_id, cnt in zip(unique_cls, counts)}
+
+                    results[label] = {
+                        "mask": pred_mask,
+                        "rgb_mask": rgb_mask,
+                        "overlay": overlay_img,
+                        "pct_map": pct_map
+                    }
+
+        # ---------------------------------------------------------------------
+        # DISPLAY MODE 1: SINGLE MODEL ANALYSIS
+        # ---------------------------------------------------------------------
+        if app_mode == "Single Model Analysis":
+            label = selected_models[0]
+            res = results[label]
+
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.subheader("📷 Original Photo")
+                st.image(display_img, use_container_width=True)
+            with col2:
+                st.subheader("🎨 Predicted Mask")
+                st.image(res["rgb_mask"], use_container_width=True)
+            with col3:
+                st.subheader("🔍 Blended Overlay Map")
+                st.image(res["overlay"], use_container_width=True)
+
+            st.markdown("---")
+            st.subheader(f"📊 Surface Area Distribution ({label})")
+            
+            stats_data = []
+            for i, name in enumerate(CLASS_NAMES):
+                pct = res["pct_map"].get(i, 0.0)
+                stats_data.append({
+                    "Class ID": i,
+                    "Class Name": name,
+                    "Coverage (%)": f"{pct:.2f}%"
+                })
+            st.dataframe(pd.DataFrame(stats_data), use_container_width=True)
+
+        # ---------------------------------------------------------------------
+        # DISPLAY MODE 2: MULTI-MODEL COMPARISON
+        # ---------------------------------------------------------------------
+        else:
+            st.subheader(f"🔍 Multi-Model Comparison ({len(results)} Selected)")
+
+            # Input Reference Image Top Banner
+            st.image(display_img, caption="Input Aerial Photo (Resized 128x128)", width=250)
+            st.markdown("---")
+
+            # Dynamic Columns for Side-by-Side Comparison
+            cols = st.columns(len(results))
+            for idx, (label, res) in enumerate(results.items()):
+                with cols[idx]:
+                    st.markdown(f"#### {label}")
+                    st.image(res["overlay"], caption="Blended Overlay Map", use_container_width=True)
+                    st.image(res["rgb_mask"], caption="Raw Segmentation Mask", use_container_width=True)
+
+            # Consolidated Comparative Surface Area Table
+            st.markdown("---")
+            st.subheader("📊 Comparative Class Surface Area Coverage (%)")
+
+            comp_rows = []
+            for i, name in enumerate(CLASS_NAMES):
+                row = {"Class ID": i, "Class Name": name}
+                for label in selected_models:
+                    if label in results:
+                        pct = results[label]["pct_map"].get(i, 0.0)
+                        row[label] = f"{pct:.2f}%"
+                comp_rows.append(row)
+
+            df_comp = pd.DataFrame(comp_rows)
+            st.dataframe(df_comp, use_container_width=True)
+
+else:
+    st.info("💡 Upload an aerial photograph above to analyze or compare model predictions.")
